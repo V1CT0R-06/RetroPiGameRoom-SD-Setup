@@ -1,37 +1,30 @@
 # RetroPiGameRoom SD Setup
 
-Build and flash the Batocera 43.1 setup used for the GLUA RetroPiGameRoom on Raspberry Pi 3B+.
+Configuração Batocera 43.1 do RetroPiGameRoom para Raspberry Pi 3B+.
 
-## Requirements
+## Gravar o cartão no Windows ou Linux
 
-- Raspberry Pi 3B+, power supply, HDMI display and USB controller.
-- A 16 GB or larger microSD card and a reader that macOS sees as removable.
-- A Mac (Intel or Apple Silicon) with an administrator account, Git, Homebrew, internet access and at least 25 GB of free space for the base image. Allow more space for games.
-- Python 3.10 or later, `curl`, `e2fsprogs`, `mtools` and 7-Zip. Install the Homebrew packages with `brew install python e2fsprogs mtools sevenzip`.
+Precisas de um cartão microSD de 16 GB ou mais, de um leitor de cartões e do ficheiro `glua-arcade-pi3bplus.img`. Se ainda não tens a imagem, vê como a preparar abaixo.
 
-## Download
+1. Instala e abre o Raspberry Pi Imager. [Descarregar](https://www.raspberrypi.com/software/)
+2. Escolhe **Raspberry Pi 3**. Na lista de sistemas, escolhe **Use custom** e abre o ficheiro `.img`.
+3. Insere o microSD. Em **Storage**, escolhe o cartão pelo nome e pela capacidade. Se tiveres dúvidas, retira o cartão e volta a inseri-lo para veres qual aparece na lista.
+4. Carrega em **Next**, revê o cartão escolhido e carrega em **Write**. **Isto apaga tudo no cartão.** Espera que a gravação e a verificação terminem antes de ejetar o cartão.
+
+Coloca o cartão no Raspberry Pi, liga o ecrã e o comando e liga a alimentação.
+
+## Preparar a imagem
+
+Precisas de internet e de pelo menos 25 GB livres. Podes preparar a imagem em macOS, Linux ou Ubuntu no WSL. [Instalar o WSL no Windows](https://learn.microsoft.com/en-us/windows/wsl/install)
+
+- Em Ubuntu ou Debian, corre `sudo apt update` e depois `sudo apt install git curl python3 e2fsprogs mtools 7zip`.
+- Num Mac com Git e Homebrew, corre `brew install python e2fsprogs mtools sevenzip`.
 
 ```sh
 git clone https://github.com/V1CT0R-06/RetroPiGameRoom-SD-Setup.git
 cd RetroPiGameRoom-SD-Setup
 ```
 
-## Flash the microSD card
+Para adicionar jogos, põe as tuas ROMs nas pastas da consola em `roms/`. Em `config/games.json`, marca os jogos com `"selected": true` e usa os nomes indicados em `files`. Para jogos fora da lista, usa `"include_unlisted": true` em `config/library.json`. Para PlayStation, põe uma BIOS indicada em `config/bios.json` na pasta `bios/`. Para arcade, põe os ZIPs FBNeo em `roms/arcade/` e indica os nomes em `validated_files` no `config/arcade.json`.
 
-1. Add your games as described below, then run `./prepare.sh`. Check the image size and minimum card capacity in `build/READINESS.txt`.
-2. Insert the card and run `./flash.sh --dry-run` to list eligible disks.
-3. Run `./flash.sh` and enter the card's disk ID. Check the name and size, then type the confirmation shown (for example, `APAGAR disk4`). This erases the entire card. Wait for verification and eject to finish.
-
-Use `./flash.sh --fill-card` in step 3 to use the card's extra space. This needs more than three times the card's capacity in free space on the Mac.
-
-## Boot and play
-
-Insert the card in the Pi, connect HDMI and a USB controller, then power it on. Choose a system and a game in Batocera. If needed, use **Controller & Bluetooth Settings** to map the controller. Press **Hotkey + Start** to return to the menu. The supplied profiles use **Select** as the hotkey when a Select button is available.
-
-## Add games
-
-Copy ROMs you can legally use into the matching folders in `roms/`. In `config/games.json`, set `selected` to `true` for the games you want and match any filenames in their `files` lists. For unlisted titles, set `include_unlisted` to `true` in `config/library.json`.
-
-For PlayStation games, put a BIOS dump listed in `config/bios.json` in `bios/` and keep any `.cue` files with their tracks. For arcade games, put compatible FBNeo ZIPs in `roms/arcade/` and add their filenames to `validated_files` in `config/arcade.json`.
-
-Run `./prepare.sh` again after changing the library. Check `build/LIBRARY.md` to see which games will be included. Back up your saves before reflashing a card you have used.
+Corre `./prepare.sh` com Python 3.10 ou mais recente. A imagem fica em `cache/master/glua-arcade-pi3bplus.img`. Se usares o WSL, abre a pasta da imagem no Explorador com `cd cache/master && explorer.exe .`. Usa o `.img` no Raspberry Pi Imager. O `./flash.sh` do projeto só funciona em macOS.
