@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+.DS_Store
+/build/
+/cache/
+/.wifi.local.json
+/controllers/*
+!/controllers/.gitkeep
+/bios/*
+!/bios/.gitkeep
+/roms/**/*
+!/roms/**/
+!/roms/**/.gitkeep
+*.img
+*.img.*

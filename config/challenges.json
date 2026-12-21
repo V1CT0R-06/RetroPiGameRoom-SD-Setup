@@ -1,0 +1,26 @@
+[
+  {
+    "id": "platformers",
+    "station": 1,
+    "name": "Plataformas",
+    "game": "Super Mario All-Stars + Super Mario World",
+    "mode": "stopwatch",
+    "rules": "Compilação SNES USA Super Mario All-Stars + Super Mario World: selecionar Super Mario World, novo jogo. Yoshi’s Island 1; Mario pequeno, sem itens, sem Yoshi; início ao primeiro movimento após entrada no nível; fim ao tocar na fita da meta. Morte ou abandono = falha."
+  },
+  {
+    "id": "fighting",
+    "station": 2,
+    "name": "Combate",
+    "game": "Street Fighter II Turbo",
+    "mode": "stopwatch",
+    "rules": "SNES Street Fighter II Turbo (Europe, Rev 1); modo NORMAL, Ryu contra CPU Dhalsim; dificuldade 1 estrela; melhor de três rounds, tempo normal. Confirmar Dhalsim antes de iniciar; se for outro, reiniciar a preparação sem consumir tentativa. Início em FIGHT do primeiro round; fim na vitória do round decisivo. Perder ou abandonar = falha. Usar sempre a mesma ROM PAL e core; validar confronto no primeiro arranque."
+  },
+  {
+    "id": "racing",
+    "station": 3,
+    "name": "Corridas",
+    "game": "Super Mario Kart",
+    "mode": "manual",
+    "rules": "SNES USA; Time Trial (classe fixa do modo, sem escolha de cc); Mario; Mushroom Cup, Mario Circuit 1; tempo total de 5 voltas. Sem ghost de terceiros, atalhos com glitches ou save states."
+  }
+]
