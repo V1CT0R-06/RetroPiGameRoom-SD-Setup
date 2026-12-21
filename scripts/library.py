@@ -110,8 +110,19 @@ def add_artwork(dest,trees,games):
    included+=1
  return dict(included=included,total=len(games),missing=missing)
 
-def build():
+def build(build_dir=None,runtime_root=None,*,adapt_to_board=False):
  """One userdata tree for EVERY board, including compatible additional games."""
+ build_dir=build_dir or ROOT/'build'
+ runtime_root=runtime_root or ROOT/'cache/runtime/root'
+ emulationstation=runtime_root/'usr/share/emulationstation'
+ registry=emulationstation/'es_systems.cfg'
+ systems_xml=ET.parse(registry).findall('system') if registry.exists() else []
+ available={system.findtext('name'): {
+  emulator.get('name'):{core.text for core in emulator.findall('cores/core')}
+  for emulator in system.findall('emulators/emulator')
+ } for system in systems_xml}
+ if adapt_to_board and not available:
+  raise ValueError('A imagem base não contém a lista de sistemas do Batocera.')
  stations=load('stations.json');wanted=load('games.json');systems=load('systems.json')
  selection=load('library.json')
  if type(selection.get('include_unlisted')) is not bool or any(type(g.get('selected')) is not bool for g in wanted):raise ValueError('selected e include_unlisted têm de ser true ou false.')
@@ -126,9 +137,9 @@ def build():
   raise ValueError('As três provas permanecem nas estações 1, 2 e 3.')
  if any(not s.get('enabled',True) for s in stations[:3]):raise ValueError('As três estações oficiais devem estar ativas.')
  for sid in range(1,6):
-  old=ROOT/'build'/f'station-{sid}'
+  old=build_dir/f'station-{sid}'
   if old.is_dir() and not old.is_symlink():shutil.rmtree(old)
- dest=ROOT/'build/shared';dest.mkdir(parents=True,exist_ok=True)
+ dest=build_dir/'shared';dest.mkdir(parents=True,exist_ok=True)
  # Delete only our generated bundle, never imports or tournament data.
  shutil.rmtree(dest);dest.mkdir()
  for folder in ('system/configs/emulationstation','roms','bios','saves','screenshots'):(dest/folder).mkdir(parents=True,exist_ok=True)
@@ -150,6 +161,9 @@ def build():
     if ext not in extensions:
      if ext not in ('.bin','.xml','.png','.jpg','.txt'):report['blocked'].append(str(path.relative_to(ROOT))+': extensão não suportada')
      continue
+    output_system='fbneo' if system=='arcade' else system
+    if adapt_to_board and output_system not in available:
+     report['blocked'].append(str(path.relative_to(ROOT))+': sistema indisponível neste modelo');continue
     if system=='arcade' and path.name not in arcade['validated_files']:
      report['blocked'].append(str(path.relative_to(ROOT))+': romset arcade ainda não validado');continue
     matches=[g for g in wanted if matches_game(g,system,path,base)]
@@ -210,6 +224,7 @@ def build():
  # Use the image's standalone N64 default; it requires uncompressed ROMs.
  settings.update({'n64.emulator':'mupen64plus','n64.core':'glide64mk2','n64.videomode':'640x480','n64.mupen64plus_ratio':'4/3','n64.mupen64plus_frameskip':'0','n64.mupen64plus_LoadHiResTextures':'0','n64.mupen64plus_AntiAliasing':'0','n64.mupen64-controller1':'retropad','n64.mupen64-controller2':'retropad'})
  settings.update(pi_profile.settings(ROOT))
+ if adapt_to_board:settings=pi_profile.compatible_cores(settings,available)
  settings.update(wifi_settings())
  report['wifi']={'enabled':settings.get('wifi.enabled')=='1','country':settings.get('wifi.country')}
  configuration=dest/'system/batocera.conf'
@@ -217,18 +232,16 @@ def build():
  configuration.chmod(0o600)
  service=dest/'system/services/glua_hdmi_audio';service.parent.mkdir(parents=True,exist_ok=True)
  shutil.copy2(Path(__file__).resolve().parent/'glua_hdmi_audio',service);service.chmod(0o755)
- es=ET.Element('config');ET.SubElement(es,'bool',name='ParseGamelistOnly',value='true');ET.SubElement(es,'bool',name='HiddenSystemsShowGames',value='false')
- registry=ROOT/'cache/runtime/root/usr/share/emulationstation/es_systems.cfg'
- if registry.exists():
-  available={s.findtext('name') for s in ET.parse(registry).findall('system')}
-  ET.SubElement(es,'string',name='HiddenSystems',value=';'.join(sorted(available-set(trees))))
+ es=ET.Element('config');ET.SubElement(es,'bool',name='ParseGamelistOnly',value='false' if adapt_to_board else 'true');ET.SubElement(es,'bool',name='HiddenSystemsShowGames',value='false')
+ if not adapt_to_board and registry.exists():
+  ET.SubElement(es,'string',name='HiddenSystems',value=';'.join(sorted(available.keys()-set(trees))))
  pi_profile.configure_menu(es,any(g['system']=='psx' for g in report['games']) and any(v=='OK' for v in report['bios']['psx'].values()))
  ET.ElementTree(es).write(dest/'system/configs/emulationstation/es_settings.cfg',encoding='utf-8',xml_declaration=True)
  report['artwork']=add_artwork(dest,trees,report['games'])
  for system,tree in trees.items():ET.ElementTree(tree).write(dest/'roms'/system/'gamelist.xml',encoding='utf-8',xml_declaration=True)
  report['controllers']=validate_controllers(dest)
  input_target=dest/'system/configs/emulationstation/es_input.cfg'
- input_source=input_target if input_target.exists() else ROOT/'cache/runtime/root/usr/share/emulationstation/es_input.cfg'
+ input_source=input_target if input_target.exists() else emulationstation/'es_input.cfg'
  if input_source.exists():
   mapped,count,skipped=pi_profile.select_hotkey(input_source.read_bytes());input_target.write_bytes(mapped)
   report['hotkeys']=dict(select_profiles=count,profiles_without_select=skipped)
@@ -236,9 +249,9 @@ def build():
   report['stations'].append(dict(id=station['id'],enabled=station['enabled'],challenge=station.get('challenge'),library='shared',games=len(report['games'])))
  (dest/'system/glua-library.json').write_text(json.dumps(dict(games=report['games'],selected=report['selected'],selected_missing=report['selected_missing']),ensure_ascii=False,indent=2)+'\n')
  manifest=[dict(path=p.relative_to(dest).as_posix(),size=p.stat().st_size,sha256=digest(p)) for p in sorted(dest.rglob('*')) if p.is_file()]
- (ROOT/'build/shared-manifest.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2)+'\n')
- (ROOT/'build/readiness.json').write_text(json.dumps(report,ensure_ascii=False,indent=2)+'\n')
- lines=['GLUA — biblioteca única para todos os Raspberry Pi 3B+',f"ROMs disponíveis: {len(report['available'])}; jogos selecionados no manifesto: {len(report['selected'])}; jogos incluídos: {len(report['games'])}; selecionados em falta: {len(report['selected_missing'])}; erros: {len(report['errors'])}",'Comandos: '+('mapeamento fornecido e declarado validado' if report['controllers'] else 'testar primeiro os perfis incluídos; mapear apenas se necessário'),'Selecionados em falta: '+', '.join(report['selected_missing']),'Pedidos em falta: '+', '.join(report['missing']),'Opcionais em falta: '+', '.join(report['missing_optional']),'Compatibilidade/desempenho físico ainda não testados.']
+ (build_dir/'shared-manifest.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2)+'\n')
+ (build_dir/'readiness.json').write_text(json.dumps(report,ensure_ascii=False,indent=2)+'\n')
+ lines=['GLUA RetroPiGameRoom',f"ROMs disponíveis: {len(report['available'])}; jogos selecionados no manifesto: {len(report['selected'])}; jogos incluídos: {len(report['games'])}; selecionados em falta: {len(report['selected_missing'])}; erros: {len(report['errors'])}",'Comandos: '+('mapeamento fornecido e declarado validado' if report['controllers'] else 'testar primeiro os perfis incluídos; mapear apenas se necessário'),'Selecionados em falta: '+', '.join(report['selected_missing']),'Pedidos em falta: '+', '.join(report['missing']),'Opcionais em falta: '+', '.join(report['missing_optional']),'Compatibilidade/desempenho físico ainda não testados.']
  inventory=['# Biblioteca comum','', '| Jogo / ROM | Estado | Ficheiro |','|---|---|---|']
  for game in wanted:
   found=[f['source'] for f in report['available'] if f['title']==game['title'] and f['system']==game['system']]
@@ -247,8 +260,8 @@ def build():
  for file in report['available']:
   if (file['system'],file['title']) not in {(g['system'],g['title']) for g in wanted}:inventory.append('| '+file['title'].replace('|','/')+' | '+('Incluído (include_unlisted)' if file['selected'] else 'Disponível, não selecionado')+' | '+file['source'].replace('|','/')+' |')
  inventory+=['','## Bloqueios/erros',*['- '+item for item in report['blocked']+report['errors']]]
- (ROOT/'build/LIBRARY.md').write_text('\n'.join(inventory)+'\n')
- (ROOT/'build/READINESS.txt').write_text('\n'.join(lines)+'\n');print('\n'.join(lines))
+ (build_dir/'LIBRARY.md').write_text('\n'.join(inventory)+'\n')
+ (build_dir/'READINESS.txt').write_text('\n'.join(lines)+'\n');print('\n'.join(lines))
  return report
 if __name__=='__main__':
  try:build()

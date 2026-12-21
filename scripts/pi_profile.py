@@ -21,6 +21,24 @@ def settings(root):
     values.update({prefix+key:value for key,value in override.items()})
  return values
 
+
+def compatible_cores(values, systems):
+ """Keep preferred cores when the target release exposes them."""
+ filtered = dict(values)
+ for key, core in values.items():
+  if not key.endswith('.core'):
+   continue
+  target = key.removesuffix('.core')
+  system = target.partition('[')[0]
+  emulator = values.get(system+'.emulator')
+  available = systems.get(system, {}).get(emulator, set())
+  if core in available:
+   continue
+  filtered.pop(key)
+  if system == target:
+   filtered.pop(system+'.emulator', None)
+ return filtered
+
 def patch_config(text,values):
  lines=[]
  for line in text.splitlines():

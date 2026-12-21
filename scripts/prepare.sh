@@ -1,17 +1,31 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-MODE="${1:-}"
+model=pi3
+dry_run=false
+while [[ "$#" -gt 0 ]]; do
+ case "$1" in
+  --dry-run) dry_run=true; shift ;;
+  --model)
+   [[ "$#" -ge 2 ]] || { echo 'Indica o modelo: pi1, pi2, pi3, pi4 ou pi5.'; exit 1; }
+   model="$2"; shift 2 ;;
+  -h|--help) echo 'Uso: ./prepare.sh [--model pi1|pi2|pi3|pi4|pi5] [--dry-run]'; exit 0 ;;
+  *) echo "Opção desconhecida: $1"; exit 1 ;;
+ esac
+done
+case "$model" in
+ pi1|pi2|pi3|pi4|pi5) ;;
+ *) echo 'Indica o modelo: pi1, pi2, pi3, pi4 ou pi5.'; exit 1 ;;
+esac
 echo "Sistema: $(uname -s) / $(uname -m)"
 for name in python3 git curl; do command -v "$name" || { echo "Falta $name."; exit 1; }; done
 python3 -c 'import sys; assert sys.version_info >= (3,10), "É necessário Python >=3.10"'
-if [[ "$MODE" == --dry-run ]]; then
- python3 scripts/images.py --dry-run
- python3 scripts/master.py --dry-run
+if "$dry_run"; then
+ python3 scripts/images.py --model "$model" --dry-run
+ python3 scripts/master.py --model "$model" --dry-run
  echo 'DRY RUN: sem instalação, download, formatação ou acesso a discos.'
  exit 0
 fi
-[[ -z "$MODE" ]] || { echo 'Opção: --dry-run.'; exit 1; }
 # Native filesystem tools manipulate image FILES. No VM or filesystem driver.
 python3 - <<'PY'
 import sys,subprocess,os
@@ -28,10 +42,5 @@ if missing:
  env=dict(os.environ,HOMEBREW_NO_AUTO_UPDATE='1',HOMEBREW_NO_INSTALL_CLEANUP='1',HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK='1')
  subprocess.run(['brew','install',*missing],env=env,check=True)
 PY
-if [[ -f cache/images/batocera-bcm2837-43.1-20260530.img.gz && -f cache/images/batocera-bcm2837-43.1-20260530.img.gz.md5 ]]; then
- python3 scripts/images.py --verify-only
-else
- python3 scripts/images.py
-fi
-python3 scripts/master.py
-echo 'Preparação concluída. Consulta build/READINESS.txt. Para cada cartão: ./flash.sh'
+python3 scripts/images.py --model "$model"
+python3 scripts/master.py --model "$model"

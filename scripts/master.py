@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Create/verify one offline Pi 3B+ disk image using ordinary files, never devices."""
+"""Build and verify Raspberry Pi images using regular files."""
 import argparse
 import fcntl
 import gzip
@@ -14,11 +14,13 @@ import sys
 import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
+import images
 import library
 import pi_profile
 from library import digest
 ROOT=Path(__file__).resolve().parent.parent
 MIB=1024*1024
+ZERO_BLOCK = bytes(8*MIB)
 
 
 def tool(name):
@@ -47,13 +49,16 @@ def partitions(path):
   raise ValueError('Partições desalinhadas, sobrepostas ou fora dos limites da imagem.')
  return result
 
-def copy_range(source,target,start,size,offset=0):
+def copy_range(source,target,start,size,offset=0,*,sparse=False):
  with source.open('rb') as src,target.open('r+b' if target.exists() else 'wb') as dst:
   src.seek(start);dst.seek(offset)
   while size:
    block=src.read(min(size,8*MIB))
    if not block:raise ValueError('Imagem truncada durante a cópia.')
-   dst.write(block);size-=len(block)
+   if sparse and block == ZERO_BLOCK: dst.seek(len(block),os.SEEK_CUR)
+   else: dst.write(block)
+   size-=len(block)
+  if sparse and dst.tell()>target.stat().st_size:dst.truncate()
 
 def fat_read(image,start,name):
  return subprocess.check_output([tool('mtype'),'-i',f'{image}@@{start}','::/'+name]).decode()
@@ -62,9 +67,7 @@ def disable_resize(text):
  lines=[line for line in text.splitlines() if not re.match(r'^\s*(autoresize|format-internal|sharedevice)\s*=',line)]
  return '\n'.join(lines)+'\n# GLUA: userdata já preparado; nunca reformatar no primeiro arranque.\nsharedevice=INTERNAL\nautoresize=false\n'
 
-def source_image():
- config=library.load('images.json')
- if config['architecture']!='bcm2837' or config['model']!='Raspberry Pi 3 Model B+':raise ValueError('Só é suportada a imagem Pi 3B+ bcm2837.')
+def source_image(config):
  compressed=ROOT/'cache/images'/config['url'].rsplit('/',1)[1]
  path=compressed.with_suffix('');metadata=path.with_suffix('.source.json')
  expected=dict(compressed_sha256=digest(compressed))
@@ -72,52 +75,65 @@ def source_image():
  if cached.get('compressed_sha256')==expected['compressed_sha256'] and path.exists() and digest(path)==cached.get('sha256'):return path
  temporary=Path(str(path)+'.tmp')
  print('A descomprimir imagem oficial para cache...',flush=True)
- with gzip.open(compressed,'rb') as src,temporary.open('wb') as dst:shutil.copyfileobj(src,dst,8*MIB)
+ with gzip.open(compressed,'rb') as src,temporary.open('wb') as dst:
+  while block:=src.read(8*MIB):
+   if block == ZERO_BLOCK: dst.seek(len(block),os.SEEK_CUR)
+   else: dst.write(block)
+  dst.truncate()
  partitions(temporary);temporary.replace(path)
  metadata.write_text(json.dumps(dict(**expected,sha256=digest(path)),indent=2))
  return path
 
-def runtime(base):
- """Read actual boot scripts/configuration from the pinned OS, not assumptions."""
- cache=ROOT/'cache/runtime';cache.mkdir(parents=True,exist_ok=True)
+def runtime(base,config,cache,legacy):
+ """Read the boot files, settings and controller profiles from the chosen release."""
+ cache.mkdir(parents=True,exist_ok=True)
  first=partitions(base)[0]
- for fat_name,local_name in [('boot/batocera','batocera.squashfs'),('boot/rufomaculata','rufomaculata.squashfs')]:
-  destination=cache/local_name
-  # mcopy overwrites only this generated regular file; never mounts any disk.
-  run([tool('mcopy'),'-o','-i',f'{base}@@{first["start"]}','::/'+fat_name,destination],stdout=subprocess.DEVNULL)
+ if fat_read(base,first['start'],'boot/batocera.board').strip()!=config['architecture']:
+  raise ValueError('A imagem base não corresponde ao modelo escolhido.')
  files=['etc/init.d/S02resize','etc/init.d/S12populateshare','usr/share/emulationstation/es_systems.cfg','usr/share/batocera/datainit/system/batocera.conf','usr/share/batocera/batocera.version','usr/share/emulationstation/es_input.cfg','etc/init.d/S08connman']
- run([tool('7z'),'x','-y','-o'+str(cache/'root'),cache/'batocera.squashfs',*files],stdout=subprocess.DEVNULL)
  root=cache/'root'
+ if root.exists():shutil.rmtree(root)
+ boot_files={}
+ with tempfile.TemporaryDirectory(prefix='glua-boot-',dir=cache) as temporary:
+  archive=Path(temporary)/'batocera.squashfs'
+  mcopy=tool('mcopy');fat=f'{base}@@{first["start"]}'
+  run([mcopy,'-i',fat,'::/boot/batocera',archive],stdout=subprocess.DEVNULL)
+  boot_files['boot/batocera']=digest(archive)
+  run([tool('7z'),'x','-y','-o'+str(root),archive,*files],stdout=subprocess.DEVNULL)
+  system_listing=subprocess.check_output([tool('7z'),'l','-ba',archive],text=True) if legacy else ''
+  archive.unlink()
+  run([mcopy,'-i',fat,'::/boot/rufomaculata',archive],stdout=subprocess.DEVNULL)
+  boot_files['boot/rufomaculata']=digest(archive)
+  core_listing=subprocess.check_output([tool('7z'),'l','-ba',archive],text=True) if legacy else ''
+  archive.unlink()
+  names=['config.txt','cmdline.txt','boot/linux','boot/initrd.lz4','boot/batocera.board']
+  if legacy:names+=['bootcode.bin','start.elf','fixup.dat','bcm2710-rpi-3-b-plus.dtb','bcm2710-rpi-3-b.dtb']
+  asset=Path(temporary)/'asset'
+  for name in names:
+   run([mcopy,'-o','-i',fat,'::/'+name,asset],stdout=subprocess.DEVNULL)
+   if not asset.stat().st_size:raise ValueError('Ficheiro de arranque vazio: '+name)
+   boot_files[name]=digest(asset)
  resize=(root/files[0]).read_text();populate=(root/files[1]).read_text()
  if 'autoresize' not in resize or 'format-internal' not in resize or 'mkfs.ext4' not in resize:
   raise ValueError('Comportamento de primeiro arranque desconhecido; rever esta versão antes de construir.')
- if '43.1' not in (root/'usr/share/batocera/batocera.version').read_text():raise ValueError('Versão real inesperada no sistema base.')
+ version=(root/files[4]).read_text().strip()
+ if not re.match(r'^'+re.escape(config['version'])+r'(?:\s|$)',version):raise ValueError('Versão real inesperada no sistema base: '+version)
  if '[ ! -e "${OUT}/${FILE}" ]' not in populate or 'system/batocera.conf' not in populate:
   raise ValueError('Não foi possível confirmar preservação das configurações no primeiro arranque.')
- listing=subprocess.check_output([tool('7z'),'l','-ba',cache/'rufomaculata.squashfs'],text=True)
- cores=['fceumm','snes9x','snes9x_next','genesisplusgx','gambatte','mgba','fbneo','pcsx_rearmed']
- for core in cores:
-  if f'usr/lib/libretro/{core}_libretro.so' not in listing:raise ValueError(f'Core ausente na imagem: {core}')
- system_listing=subprocess.check_output([tool('7z'),'l','-ba',cache/'batocera.squashfs'],text=True)
- wifi_firmware=['lib/firmware/brcm/brcmfmac43430-sdio.raspberrypi,3-model-b.bin','lib/firmware/brcm/brcmfmac43430-sdio.raspberrypi,3-model-b.clm_blob','lib/firmware/brcm/brcmfmac43430-sdio.raspberrypi,3-model-b.txt']
- for filename in wifi_firmware:
-  if filename not in system_listing:raise ValueError('Firmware Wi-Fi Pi 3B ausente na imagem: '+filename)
- network=(root/'etc/init.d/S08connman').read_text()
+ network=(root/files[6]).read_text()
  if 'Autoconnect=true' not in network or 'wifi${X}.ssid' not in network:raise ValueError('Rever o mecanismo Wi-Fi desta versão antes de preparar credenciais.')
- n64_files=['usr/bin/mupen64plus','usr/lib/libmupen64plus.so.2.0.0','usr/lib/mupen64plus/mupen64plus-video-glide64mk2.so','usr/lib/mupen64plus/mupen64plus-input-sdl.so','usr/lib/mupen64plus/mupen64plus-audio-sdl.so','usr/lib/mupen64plus/mupen64plus-rsp-hle.so']
- for filename in n64_files:
-  if filename not in system_listing:raise ValueError('Componente N64 ausente na imagem: '+filename)
- boot_files={}
- with tempfile.TemporaryDirectory(prefix='glua-boot-',dir=cache) as temporary:
-  for name in ['bootcode.bin','start.elf','fixup.dat','bcm2710-rpi-3-b-plus.dtb','bcm2710-rpi-3-b.dtb','config.txt','cmdline.txt','boot/linux','boot/initrd.lz4','boot/batocera.board']:
-   target=Path(temporary)/'asset'
-   run([tool('mcopy'),'-o','-i',f'{base}@@{first["start"]}','::/'+name,target],stdout=subprocess.DEVNULL)
-   if not target.stat().st_size:raise ValueError('Ficheiro de arranque vazio: '+name)
-   boot_files[name]=digest(target)
- boot_files['boot/batocera']=digest(cache/'batocera.squashfs')
- boot_files['boot/rufomaculata']=digest(cache/'rufomaculata.squashfs')
- profiles=ET.parse(root/'usr/share/emulationstation/es_input.cfg').findall('inputConfig[@type="joystick"]')
- return dict(pi3b_wifi_firmware=wifi_firmware,wifi_startup_sha256=digest(root/'etc/init.d/S08connman'),n64_components=n64_files,boot_files=boot_files,default_controller_profiles=len(profiles),version=(root/'usr/share/batocera/batocera.version').read_text().strip(),boot_scripts={f:digest(root/f) for f in files[:2]},cores=cores)
+ profiles=ET.parse(root/files[5]).findall('inputConfig[@type="joystick"]')
+ evidence=dict(boot_files=boot_files,default_controller_profiles=len(profiles),version=version,boot_scripts={f:digest(root/f) for f in files[:2]},wifi_startup_sha256=digest(root/files[6]))
+ if legacy:
+  cores=['fceumm','snes9x','snes9x_next','genesisplusgx','gambatte','mgba','fbneo','pcsx_rearmed']
+  for core in cores:
+   if f'usr/lib/libretro/{core}_libretro.so' not in core_listing:raise ValueError(f'Core ausente na imagem: {core}')
+  wifi_firmware=['lib/firmware/brcm/brcmfmac43430-sdio.raspberrypi,3-model-b.'+suffix for suffix in ('bin','clm_blob','txt')]
+  n64_files=['usr/bin/mupen64plus','usr/lib/libmupen64plus.so.2.0.0','usr/lib/mupen64plus/mupen64plus-video-glide64mk2.so','usr/lib/mupen64plus/mupen64plus-input-sdl.so','usr/lib/mupen64plus/mupen64plus-audio-sdl.so','usr/lib/mupen64plus/mupen64plus-rsp-hle.so']
+  for filename in wifi_firmware+n64_files:
+   if filename not in system_listing:raise ValueError('Componente Pi 3B+ ausente na imagem: '+filename)
+  evidence.update(pi3b_wifi_firmware=wifi_firmware,n64_components=n64_files,cores=cores)
+ return evidence
 
 def userdata_size(manifest,config):
  if config.get('autoresize') is not False:raise ValueError('A imagem offline exige autoresize=false para preservar dados.')
@@ -130,28 +146,29 @@ def quote(value):
  if any(ord(c)<32 for c in str(value)):raise ValueError('Caminho com caracteres de controlo.')
  return '"'+str(value).replace('\\','\\\\').replace('"','\\"')+'"'
 
-def verify_boot_assets(image,start,expected):
+def verify_boot_assets(image,start,expected,architecture):
  with tempfile.TemporaryDirectory(prefix='glua-boot-check-',dir=ROOT/'cache/master') as tmp:
   asset=Path(tmp)/'asset'
   for name,sha in expected.items():
    run([tool('mcopy'),'-o','-i',f'{image}@@{start}','::/'+name,asset],stdout=subprocess.DEVNULL)
    if digest(asset)!=sha:raise ValueError('Ficheiro de arranque alterado: '+name)
  config=fat_read(image,start,'config.txt')
- if not re.search(r'^arm_64bit=1$',config,re.M) or not re.search(r'^kernel=boot/linux$',config,re.M) or not re.search(r'^initramfs boot/initrd.lz4$',config,re.M):raise ValueError('Configuração de arranque Pi 3B+ inesperada.')
- if 'dev=LABEL=BATOCERA' not in fat_read(image,start,'cmdline.txt') or fat_read(image,start,'boot/batocera.board').strip()!='bcm2837':raise ValueError('Referência ao dispositivo/placa de arranque inesperada.')
+ if not re.search(r'^kernel=boot/linux$',config,re.M) or not re.search(r'^initramfs boot/initrd.lz4$',config,re.M):raise ValueError('Configuração de arranque Raspberry Pi inesperada.')
+ if architecture in ('bcm2837','bcm2711','bcm2712') and not re.search(r'^arm_64bit=1$',config,re.M):raise ValueError('Configuração de arranque Raspberry Pi de 64 bits inesperada.')
+ if 'dev=LABEL=BATOCERA' not in fat_read(image,start,'cmdline.txt') or fat_read(image,start,'boot/batocera.board').strip()!=architecture:raise ValueError('Referência ao dispositivo/placa de arranque inesperada.')
 
-def verify_image(image,manifest,log=None,boot_expected=None):
+def verify_image(image,manifest,log=None,boot_expected=None,architecture='bcm2837'):
  first,second=partitions(image)
  with image.open('rb') as stream:
   stream.seek(first['start']);fat=stream.read(512)
  if fat[510:512]!=b'\x55\xaa' or struct.unpack_from('<H',fat,11)[0]!=512 or fat[71:82].rstrip(b' ')!=b'BATOCERA':raise ValueError('FAT32/label BATOCERA inválido.')
- if boot_expected:verify_boot_assets(image,first['start'],boot_expected)
+ if boot_expected:verify_boot_assets(image,first['start'],boot_expected,architecture)
  boot=fat_read(image,first['start'],'batocera-boot.conf')
  if re.search(r'^\s*autoresize\s*=\s*true\s*$',boot,re.M) or re.search(r'^\s*format-internal\s*=',boot,re.M):raise ValueError('Imagem poderia apagar userdata no arranque.')
  if not re.search(r'^autoresize=false$',boot,re.M) or not re.search(r'^sharedevice=INTERNAL$',boot,re.M):raise ValueError('Falta autoresize=false/sharedevice=INTERNAL.')
  with tempfile.TemporaryDirectory(prefix='glua-verify-',dir=ROOT/'cache/master') as tmp:
   temp=Path(tmp);filesystem=temp/'userdata.ext4'
-  copy_range(image,filesystem,second['start'],second['size'])
+  copy_range(image,filesystem,second['start'],second['size'],sparse=True)
   with filesystem.open('rb') as f:
    f.seek(1024);sb=f.read(1024)
   if sb[56:58]!=b'\x53\xef' or sb[120:136].rstrip(b'\x00')!=b'SHARE':raise ValueError('Superbloco/label ext4 inválido.')
@@ -224,30 +241,44 @@ def expand_image(source,destination,capacity,manifest,record,log=None):
   result=verify_image(destination,manifest,log,record.get('runtime_evidence',{}).get('boot_files'))
  return dict(**plan,free_userdata_bytes=result['free_userdata_bytes'],files_verified=result['files_verified'],filesystem_bytes=result['filesystem_bytes'],userdata_padding_bytes=result['userdata_padding_bytes'])
 
-def write_readiness(record):
- (ROOT/'build/master-readiness.json').write_text(json.dumps(record,ensure_ascii=False,indent=2)+'\n')
- with (ROOT/'build/READINESS.txt').open('a') as f:
+def write_readiness(record,build_dir):
+ (build_dir/'master-readiness.json').write_text(json.dumps(record,ensure_ascii=False,indent=2)+'\n')
+ with (build_dir/'READINESS.txt').open('a') as f:
   f.write(f'\nMaster: {record["image"]}\nTamanho / capacidade mínima exata: {record["image_size"]} bytes ({record["image_size"]/1e9:.2f} GB)\nUserdata (partição): {record["userdata_bytes"]/MIB:.0f} MiB; ext4: {record["filesystem_bytes"]/MIB:.0f} MiB; livre: {record["free_userdata_bytes"]/MIB:.0f} MiB\nAutoexpansão desativada; espaço além da imagem permanece não utilizado.\nSHA-256: {record["sha256"]}\n')
-  f.write(f'Perfil Pi 3 incluído: revisão {record.get("performance_revision", "desconhecida")}; FPS, HDMI, SELECT e correções PS1. Não requer update-card.sh após gravar.\n')
+  f.write(f'Modelo: {record["model"]}; perfil RetroPiGameRoom revisão {record["performance_revision"]}.\n')
 
 def main():
- parser=argparse.ArgumentParser();parser.add_argument('--verify-only',action='store_true');parser.add_argument('--dry-run',action='store_true');args=parser.parse_args()
+ parser=argparse.ArgumentParser()
+ parser.add_argument('--verify-only',action='store_true')
+ parser.add_argument('--dry-run',action='store_true')
+ parser.add_argument('--model',choices=sorted(images.model_configs(ROOT)),default=images.DEFAULT_MODEL)
+ args=parser.parse_args()
+ model=args.model
+ legacy=model==images.DEFAULT_MODEL
+ base_config=images.image_config(model,ROOT)
+ architecture=base_config['architecture']
+ build_dir=ROOT/'build' if legacy else ROOT/'build'/model
+ cache=ROOT/'cache/runtime' if legacy else ROOT/'cache/runtime'/model
+ manifest_file=build_dir/'shared-manifest.json'
+ if args.dry_run:
+  print(f'DRY RUN: imagem RetroPiGameRoom para {model} ({architecture}); FAT32 original e userdata ext4.')
+  return
  folder=ROOT/'cache/master';folder.mkdir(parents=True,exist_ok=True)
- image=folder/'glua-arcade-pi3bplus.img';metadata=folder/'master.json'
+ image=folder/('glua-arcade-pi3bplus.img' if legacy else f'retropigameroom-{model}.img')
+ metadata=folder/('master.json' if legacy else f'{model}.json')
  with (folder/'build.lock').open('a') as lock:
   try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
   except BlockingIOError:raise ValueError('Master em utilização; termina a outra preparação/gravação primeiro.')
-  if args.dry_run:
-   print('DRY RUN: imagem comum Pi 3B+; FAT32 original + userdata ext4 preenchido no Mac; sem VM, rede de Pis ou acesso a discos.');return
   if args.verify_only:
-   record=json.loads(metadata.read_text());manifest=json.loads((ROOT/'build/shared-manifest.json').read_text())
-   if digest(ROOT/'build/shared-manifest.json')!=record.get('manifest_sha256'):raise ValueError('Manifesto alterado; repetir ./prepare.sh.')
+   record=json.loads(metadata.read_text());manifest=json.loads(manifest_file.read_text())
+   if digest(manifest_file)!=record.get('manifest_sha256'):raise ValueError('Manifesto alterado; repetir ./prepare.sh.')
    if digest(image)!=record['sha256']:raise ValueError('SHA-256 da imagem master incorreto.')
-   with (folder/'verify.log').open('w') as log:verify_image(image,manifest,log,record['runtime_evidence']['boot_files'])
+   with (folder/'verify.log').open('w') as log:verify_image(image,manifest,log,record['runtime_evidence']['boot_files'],architecture)
    print('Master novamente verificado, sem reconstrução.');return
-  base=source_image();evidence=runtime(base);report=library.build()
-  manifest=json.loads((ROOT/'build/shared-manifest.json').read_text());config=library.load('master.json')
-  if report['errors']:raise ValueError('Resolver erros de build/readiness.json antes de criar a imagem: '+'; '.join(report['errors']))
+  base=source_image(base_config);evidence=runtime(base,base_config,cache,legacy)
+  report=library.build(build_dir,cache/'root',adapt_to_board=not legacy)
+  manifest=json.loads(manifest_file.read_text());config=library.load('master.json')
+  if report['errors']:raise ValueError(f'Resolver erros em {build_dir.relative_to(ROOT)}/readiness.json: '+'; '.join(report['errors']))
   fingerprint=digest(base)+json.dumps(manifest,sort_keys=True)+json.dumps(config,sort_keys=True)
   for file in ['scripts/master.py','scripts/library.py','config/images.json']:fingerprint+=digest(ROOT/file)
   import hashlib
@@ -255,33 +286,36 @@ def main():
   record=json.loads(metadata.read_text()) if metadata.exists() else {}
   if record.get('fingerprint')==fingerprint and image.exists() and digest(image)==record.get('sha256'):
    print('Master existente verificado e reutilizado:',image)
-   write_readiness(record);return
+   write_readiness(record,build_dir);return
   size=userdata_size(manifest,config);first,second=partitions(base)
   if (second['start']+size)//512>0xffffffff:raise ValueError('Imagem excede limites MBR suportados.')
-  temporary=folder/'glua-arcade-pi3bplus.img.tmp';filesystem=folder/'userdata.ext4.tmp'
+  temporary=image.with_suffix('.img.tmp');filesystem=folder/'userdata.ext4.tmp'
   print(f'A construir master: boot {first["size"]/MIB:.0f} MiB + userdata {size/MIB:.0f} MiB...',flush=True)
   with temporary.open('wb') as f:f.truncate(second['start']+size)
-  copy_range(base,temporary,0,second['start'])
+  copy_range(base,temporary,0,second['start'],sparse=True)
   with temporary.open('r+b') as f:
    f.seek(446+16*second['index']+12);f.write(struct.pack('<I',size//512))
    f.seek(446+16*second['index']+5);f.write(b'\xfe\xff\xff')
-  generated=dict(line.split('=',1) for line in (ROOT/'build/shared/system/batocera.conf').read_text().splitlines() if '=' in line and not line.startswith('#'))
+  generated=dict(line.split('=',1) for line in (build_dir/'shared/system/batocera.conf').read_text().splitlines() if '=' in line and not line.startswith('#'))
   early={key:generated[key] for key in ['es.resolution','wifi.enabled','wifi.ssid','wifi.key','wifi.country'] if key in generated}
   bootconf=folder/'batocera-boot.conf';bootconf.write_text(pi_profile.patch_config(disable_resize(fat_read(base,first['start'],'batocera-boot.conf')),early));bootconf.chmod(0o600)
   run([tool('mcopy'),'-o','-i',f'{temporary}@@{first["start"]}',bootconf,'::/batocera-boot.conf'])
   with filesystem.open('wb') as f:f.truncate(size)
   with (folder/'build.log').open('w') as log:
    # Conservative ext4 features supported by the Pi kernel; all operations target files.
-   run([tool('mke2fs'),'-t','ext4','-F','-b','4096','-L','SHARE','-M','/userdata','-o','linux','-m','0','-O','^orphan_file,^metadata_csum_seed','-E','lazy_itable_init=0,lazy_journal_init=0,root_owner=0:0','-d',ROOT/'build/shared',filesystem],stdout=log,stderr=log)
-   copy_range(filesystem,temporary,0,size,second['start'])
-   result=verify_image(temporary,manifest,log,evidence['boot_files'])
-  record=dict(wifi=report['wifi'],manifest_sha256=digest(ROOT/'build/shared-manifest.json'),fingerprint=fingerprint,sha256=digest(temporary),image=str(image.relative_to(ROOT)),image_size=temporary.stat().st_size,minimum_card_bytes=temporary.stat().st_size,userdata_bytes=size,autoresize=False,ready_to_flash=True,event_ready=False,library_complete=bool(report['games']) and not report['selected_missing'],hardware_tested=False,selected=report['selected'],selected_missing=report['selected_missing'],games=report['games'],missing=report['missing'],missing_optional=report['missing_optional'],controllers=report['controllers'],runtime_evidence=evidence,**result)
+   run([tool('mke2fs'),'-t','ext4','-F','-b','4096','-L','SHARE','-M','/userdata','-o','linux','-m','0','-O','^orphan_file,^metadata_csum_seed','-E','lazy_itable_init=0,lazy_journal_init=0,root_owner=0:0','-d',build_dir/'shared',filesystem],stdout=log,stderr=log)
+   copy_range(filesystem,temporary,0,size,second['start'],sparse=True)
+   filesystem.unlink()
+   result=verify_image(temporary,manifest,log,evidence['boot_files'],architecture)
+  record=dict(model=model,architecture=architecture,wifi=report['wifi'],manifest_sha256=digest(manifest_file),fingerprint=fingerprint,sha256=digest(temporary),image=str(image.relative_to(ROOT)),image_size=temporary.stat().st_size,minimum_card_bytes=temporary.stat().st_size,userdata_bytes=size,autoresize=False,ready_to_flash=True,event_ready=False,library_complete=bool(report['games']) and not report['selected_missing'],hardware_tested=False,selected=report['selected'],selected_missing=report['selected_missing'],games=report['games'],missing=report['missing'],missing_optional=report['missing_optional'],controllers=report['controllers'],runtime_evidence=evidence,**result)
   record.update(performance_revision=library.load('performance.json')['revision'],hotkeys=report.get('hotkeys'))
-  temporary.chmod(0o600);temporary.replace(image);filesystem.unlink()
-  metadata.write_text(json.dumps(record,ensure_ascii=False,indent=2)+'\n')
-  write_readiness(record)
-  print(f'Master verificado: {image}\nCapacidade mínima: {record["minimum_card_bytes"]} bytes; jogos: {len(report["games"])}')
+  temporary.chmod(0o600);temporary.replace(image)
+  new_metadata=metadata.with_suffix('.json.tmp')
+  new_metadata.write_text(json.dumps(record,ensure_ascii=False,indent=2)+'\n')
+  new_metadata.replace(metadata)
+  write_readiness(record,build_dir)
+  print(f'Master verificado: {image}\nSeleciona este ficheiro no Raspberry Pi Imager. Capacidade mínima: {record["minimum_card_bytes"]} bytes; jogos: {len(report["games"])}')
   if not report['games']:print('ATENÇÃO: ainda não foram fornecidas ROMs; imagem preparada para arranque, mas sem jogos.')
 if __name__=='__main__':
  try:main()
- except (ValueError,OSError,subprocess.CalledProcessError,ET.ParseError) as e:sys.exit(str(e))
+ except (ValueError,EOFError,OSError,subprocess.CalledProcessError,ET.ParseError) as e:sys.exit(str(e))

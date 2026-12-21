@@ -1,0 +1,6 @@
+{
+  "pi1": {"architecture": "bcm2835", "version": "44", "date": "20261117"},
+  "pi2": {"architecture": "bcm2836", "version": "44", "date": "20261117"},
+  "pi4": {"architecture": "bcm2711", "version": "44", "date": "20261116"},
+  "pi5": {"architecture": "bcm2712", "version": "44", "date": "20261115"}
+}
